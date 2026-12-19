@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="bs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceLab — čitanje s usana i analiza iskaza</title>
+<meta name="description" content="Program koji preko kamere čita s usana i analizira lice: vizemi, prepoznavanje riječi, puls bez kontakta, treptanje, pogled, mikroizrazi i indeks stresa u odnosu na lični bazni nivo.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="10" fill="var(--mint)"/><path d="M9 21c4-5 18-5 22 0-4 6-18 6-22 0z" fill="none" stroke="#0b0b0b" stroke-width="2.6" stroke-linejoin="round"/><path d="M9 21h22" stroke="#0b0b0b" stroke-width="2"/></svg>
+    <div><b>FaceLab</b><span>čitanje s usana · analiza iskaza</span></div>
+  </div>
+  <div class="src">
+    <select id="cam" aria-label="Kamera"><option value="">Zadana kamera</option></select>
+    <button id="btnCam" class="primary" disabled>Pokreni kameru</button>
+    <label class="btn" for="file">Video datoteka</label>
+    <input type="file" id="file" accept="video/*" hidden>
+  </div>
+  <div class="status" id="status"><i></i><span>Učitavam model lica…</span></div>
+</header>
+
+<main class="grid">
+  <section class="stage">
+    <div class="frame" id="frame">
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div class="hud">
+        <span class="chip" id="hudFace">Lice: —</span>
+        <span class="chip" id="hudSpeak">Govor</span>
+        <span class="chip" id="hudPose">Glava 0° / 0°</span>
+        <span class="chip" id="hudFps">0 fps</span>
+      </div>
+      <div class="prompt" id="prompt" hidden></div>
+      <div class="banner" id="banner" hidden></div>
+      <div class="empty" id="empty">
+        <h1>Kamera, lice, analiza.</h1>
+        <p>Pokreni kameru ili učitaj video. Program prati 478 tačaka lica i 52 mišićna signala u realnom vremenu, potpuno lokalno — ništa ne napušta tvoj računar.</p>
+        <ol>
+          <li>Lice u kadru, ravnomjerno svjetlo spreda.</li>
+          <li><b>Čitanje s usana:</b> snimi po 3–5 primjera riječi koje želiš da prepoznaje.</li>
+          <li><b>Detektor laži:</b> uradi kalibraciju (45 s), pa postavljaj pitanja.</li>
+        </ol>
+      </div>
+    </div>
+    <div class="caption">
+      <div class="visemes" id="visemes" aria-label="Vizemi"></div>
+      <div class="transcript" id="transcript" aria-live="polite"><span class="ph">Ovdje se pojavljuje pročitani tekst.</span></div>
+      <div class="caprow">
+        <span id="mouthInfo" class="muted">Otvor usta —</span>
+        <span class="sp"></span>
+        <button id="btnCopyTx" class="small">Kopiraj tekst</button>
+        <button id="btnClearTx" class="small">Očisti</button>
+      </div>
+    </div>
+  </section>
+
+  <aside class="panel">
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="lips" aria-selected="true">Čitanje s usana</button>
+      <button role="tab" data-tab="truth" aria-selected="false">Detektor laži</button>
+      <button role="tab" data-tab="cfg" aria-selected="false">Postavke</button>
+    </nav>
+
+    <!-- ČITANJE S USANA -->
+    <div class="tab" id="tab-lips">
+      <div class="now">
+        <div class="vbig" id="vBig">·</div>
+        <div>
+          <div class="vname" id="vName">tišina</div>
+          <div class="bars">
+            <label>Otvor<span><i id="barOpen"></i></span></label>
+            <label>Širina<span><i id="barWide"></i></span></label>
+            <label>Zaobljenost<span><i id="barRound"></i></span></label>
+            <label>Pokret<span><i id="barMotion"></i></span></label>
+          </div>
+        </div>
+      </div>
+
+      <h2>Rječnik</h2>
+      <p class="muted">Program uči tvoje usne. Upiši riječ ili kratku frazu, klikni <b>Snimi</b>, sačekaj odbrojavanje i izgovori je jasno (može i bez glasa). 3–5 primjera po riječi.</p>
+      <form id="recForm" class="row">
+        <input id="word" placeholder="npr. hvala" autocomplete="off" maxlength="40">
+        <button class="primary" id="btnRec" type="submit">Snimi <kbd>R</kbd></button>
+      </form>
+      <div class="quick" id="quick"></div>
+      <ul class="vocab" id="vocab"></ul>
+
+      <div class="result" id="result" hidden>
+        <h2>Zadnje prepoznavanje</h2>
+        <div id="rank"></div>
+      </div>
+
+      <div class="row wrap">
+        <button id="btnEval">Provjeri tačnost</button>
+        <button id="btnExport">Izvezi rječnik</button>
+        <label class="btn" for="importVocab">Uvezi</label><input type="file" id="importVocab" accept=".json,application/json" hidden>
+        <button id="btnClearVocab" class="danger">Obriši rječnik</button>
+      </div>
+      <p id="evalOut" class="note" hidden></p>
+    </div>
+
+    <!-- DETEKTOR LAŽI -->
+    <div class="tab" id="tab-truth" hidden>
+      <div class="gauge" id="gauge" data-level="0">
+        <div>
+          <div class="gnum" id="gNum">0</div>
+          <div class="glabel">indeks stresa / 100</div>
+        </div>
+        <div class="gside">
+          <div class="gverdict" id="gVerdict">U okviru baze</div>
+          <div class="gcal" id="gCal">Nije kalibrisano — koriste se prosjeci populacije.</div>
+          <canvas id="spark" height="44"></canvas>
+        </div>
+      </div>
+
+      <div class="row wrap">
+        <button id="btnCalib" class="primary">Kalibracija 45 s <kbd>C</kbd></button>
+        <div class="progress" id="calProg" hidden><i></i></div>
+      </div>
+
+      <h2>Ispitivanje</h2>
+      <form id="askForm" class="row">
+        <input id="qText" placeholder="Pitanje (opcionalno)" autocomplete="off">
+        <button class="primary" type="submit">Postavi <kbd>Space</kbd></button>
+        <button type="button" id="btnEnd">Kraj <kbd>Enter</kbd></button>
+      </form>
+      <details class="qlist">
+        <summary>Lista pitanja za prikaz na ekranu</summary>
+        <textarea id="qList" rows="5" placeholder="Jedno pitanje po redu. N prikazuje sljedeće na videu.">Jesi li danas bio na poslu?
+Da li si ikada uzeo nešto što nije tvoje?
+Jesi li pročitao poruke na tuđem telefonu?
+Da li si rekao istinu na prošlom pitanju?</textarea>
+        <button type="button" id="btnNextQ">Sljedeće pitanje <kbd>N</kbd></button>
+      </details>
+      <p class="muted" id="qState">Nema aktivnog pitanja.</p>
+
+      <h2>Signali uživo <span class="muted small">vs. baza</span></h2>
+      <div class="metrics" id="metrics"></div>
+
+      <div class="duo">
+        <div class="pulse">
+          <h3>Puls bez kontakta</h3>
+          <div class="pnum"><b id="bpm">—</b> bpm</div>
+          <canvas id="pwave" height="56"></canvas>
+          <div class="muted small" id="pq">kvalitet signala —</div>
+        </div>
+        <div class="emo">
+          <h3>Emocije</h3>
+          <div id="emoBars"></div>
+          <div class="muted small" id="smile">Osmijeh —</div>
+        </div>
+      </div>
+
+      <h3>Mikroizrazi</h3>
+      <ul class="events" id="events"><li class="muted">Još nema događaja.</li></ul>
+    </div>
+
+    <!-- POSTAVKE -->
+    <div class="tab" id="tab-cfg" hidden>
+      <h2>Čitanje s usana</h2>
+      <label class="rng">Pauza između riječi <output id="oPause">380 ms</output><input type="range" id="cPause" min="200" max="1200" step="20" value="380"></label>
+      <label class="rng">Osjetljivost detekcije govora <output id="oSens">1.0×</output><input type="range" id="cSens" min="0.4" max="2.5" step="0.05" value="1"></label>
+      <h2>Analiza iskaza</h2>
+      <label class="rng">Prag mikroizraza <output id="oMicro">0.16</output><input type="range" id="cMicro" min="0.08" max="0.4" step="0.01" value="0.16"></label>
+      <label class="rng">Prag skretanja pogleda <output id="oGaze">14°</output><input type="range" id="cGaze" min="6" max="30" step="1" value="14"></label>
+      <h2>Prikaz</h2>
+      <label class="tgl"><input type="checkbox" id="cMesh"> Prikaži mrežu lica (478 tačaka)</label>
+      <label class="tgl"><input type="checkbox" id="cMirror" checked> Ogledalo (preslikaj kameru)</label>
+      <label class="tgl"><input type="checkbox" id="cRoi" checked> Prikaži zone mjerenja pulsa</label>
+      <h2>Kako radi</h2>
+      <div class="how">
+        <p><b>Lice:</b> MediaPipe Face Landmarker — 478 3D tačaka, 52 ARKit blendshape signala i matrica poze glave, ~30 puta u sekundi, na tvom računaru.</p>
+        <p><b>Usne:</b> 26 obilježja po frejmu (geometrija usana normalizovana razmakom očiju + mišićni signali usta). Govor se detektuje iz energije pokreta usana. Riječi se prepoznaju poređenjem sa tvojim primjerima (DTW sa pojasom Sakoe-Chiba, standardizacija, delta obilježja); duži iskazi se dekodiraju kao niz riječi (one-pass dinamičko programiranje).</p>
+        <p><b>Puls:</b> rPPG — mikro-promjene boje kože na čelu i obrazima, algoritam POS, FFT u opsegu 42–192 bpm.</p>
+        <p><b>Iskaz:</b> puls, treptanje, skretanje pogleda, pokreti glave, stiskanje usana, napetost i asimetrija lica, mikroizrazi (&lt; 0,5 s) i latencija odgovora — svaki kao z-vrijednost u odnosu na tvoju kalibraciju, ponderisano u indeks 0–100.</p>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<section class="report">
+  <div class="rhead">
+    <h2>Izvještaj sesije</h2>
+    <span class="sp"></span>
+    <button id="btnCsv">Preuzmi CSV</button>
+    <button id="btnJson">Preuzmi JSON</button>
+    <button id="btnNewSession" class="danger">Nova sesija</button>
+  </div>
+  <canvas id="timeline" height="150"></canvas>
+  <div class="scroll">
+    <table id="qtable">
+      <thead><tr><th>#</th><th>Pitanje</th><th>Latencija</th><th>Puls</th><th>Treptanje</th><th>Pogled</th><th>Mikroizrazi</th><th>Indeks</th><th>Ocjena</th></tr></thead>
+      <tbody><tr class="emptyrow"><td colspan="9">Postavi pitanje (Space) — svaki odgovor se ovdje boduje u odnosu na bazu.</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<footer class="foot">
+  <p><b>Važno:</b> ne postoji tehnologija koja pouzdano otkriva laž — ni poligraf. Ovaj program mjeri <i>odstupanje od tvog baznog nivoa</i>: stres, uzbuđenje i kognitivno opterećenje. To mogu izazvati i nervoza, ljutnja ili samo neugodno pitanje. Koristi ga za zabavu, trening i istraživanje, nikad kao dokaz protiv nekoga. Čitanje s usana prepoznaje samo riječi koje je naučilo od tebe; vizemi pokazuju oblik usta, ne tačna slova (npr. P, B i M izgledaju isto).</p>
+</footer>
+
+<div class="toast" id="toast" hidden></div>
+<script>if (location.protocol === 'file:') document.getElementById('status').innerHTML = '<i class="err"></i><span>Otvori preko start.py (dvoklik ili: python start.py) — preglednik ne dozvoljava kameru i model iz file:// adrese.</span>';</script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
