@@ -65,7 +65,7 @@ import { PACKS } from './wordpacks.js';
 
   function loadLRW() {
     if (!cfg.lrw || !isEn() || lrw.status !== 'off') return;
-    lrw.load(BASE, (got, total) => { lrwProgress = total ? got / total : got / 12e6; renderSources(); }).then(renderSources);
+    lrw.load(BASE, (got, total) => { lrwProgress = total ? got / total : got / 37e6; renderSources(); }).then(renderSources);
     renderSources();
   }
   let lrwProgress = 0;

@@ -62,13 +62,14 @@ export class LRW {
     while (this.buf.length && t - this.buf[0].t > 7000) this.buf.shift();
   }
 
-  // klip na 25 fps između t0 i t1
-  clip(t0, t1) {
+  // klip od tačno 29 kadrova na 25 fps (1.16 s) centriran na trenutak c — isto kao u treningu (LRW)
+  clip(c) {
     const out = [];
     let j = 0;
-    for (let t = t0; t <= t1; t += 40) {
-      while (j < this.buf.length - 1 && this.buf[j + 1].t <= t) j++;
-      if (this.buf[j]) out.push(this.buf[j].g);
+    for (let k = 0; k < 29; k++) {
+      const t = c - 560 + k * 40;
+      while (j < this.buf.length - 1 && Math.abs(this.buf[j + 1].t - t) <= Math.abs(this.buf[j].t - t)) j++;
+      out.push(this.buf[j].g);
     }
     return out;
   }
@@ -83,17 +84,17 @@ export class LRW {
 
   // Prepoznaj iskaz [t0, t1]. Kratko = jedna riječ (prozor 1.16 s kao u treningu), duže = klizni prozori.
   async recognize(t0, t1) {
-    if (this.status !== 'ready' || this.busy) return null;
+    if (this.status !== 'ready' || this.busy || this.buf.length < 10) return null;
     this.busy = true;
     try {
       const dur = t1 - t0, mid = (t0 + t1) / 2;
       if (dur <= 1500) {
-        const p = await this.run(this.clip(mid - 580, mid + 580));
+        const p = await this.run(this.clip(mid));
         return { words: [top(p, this.labels, 1)[0]], top: top(p, this.labels, 5) };
       }
       const wins = [];
       for (let c = t0 + 450; c <= t1 - 350; c += 280) {
-        const p = await this.run(this.clip(c - 580, c + 580));
+        const p = await this.run(this.clip(c));
         wins.push({ c, best: top(p, this.labels, 1)[0], top: top(p, this.labels, 5) });
       }
       // spoji susjedne prozore sa istom riječju, zadrži sigurne
