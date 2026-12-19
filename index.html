@@ -19,6 +19,7 @@
     <select id="cam" aria-label="Kamera"><option value="">Zadana kamera</option></select>
     <button id="btnCam" class="primary" disabled>Pokreni kameru</button>
     <label class="btn" for="file">Video datoteka</label>
+    <label class="tgl mic"><input type="checkbox" id="cMic"> Mikrofon</label>
     <input type="file" id="file" accept="video/*" hidden>
   </div>
   <div class="status" id="status"><i></i><span>Učitavam model lica…</span></div>
@@ -32,7 +33,7 @@
       <div class="hud">
         <span class="chip" id="hudFace">Lice: —</span>
         <span class="chip" id="hudSpeak">Govor</span>
-        <span class="chip" id="hudPose">Glava 0° / 0°</span>
+        <span class="chip" id="hudMic">Mikrofon</span>
         <span class="chip" id="hudFps">0 fps</span>
       </div>
       <div class="prompt" id="prompt" hidden></div>
@@ -50,6 +51,8 @@
     <div class="caption">
       <div class="visemes" id="visemes" aria-label="Vizemi"></div>
       <div class="transcript" id="transcript" aria-live="polite"><span class="ph">Ovdje se pojavljuje pročitani tekst.</span></div>
+      <div class="interim" id="interim"></div>
+      <div class="legend"><span class="s-audio">glas</span><span class="s-lips">tvoje usne</span><span class="s-lrw">AI model</span><span class="s-vz">oblici usta</span></div>
       <div class="caprow">
         <span id="mouthInfo" class="muted">Otvor usta —</span>
         <span class="sp"></span>
@@ -81,8 +84,25 @@
         </div>
       </div>
 
-      <h2>Rječnik</h2>
-      <p class="muted">Program uči tvoje usne. Upiši riječ ili kratku frazu, klikni <b>Snimi</b>, sačekaj odbrojavanje i izgovori je jasno (može i bez glasa). 3–5 primjera po riječi.</p>
+      <h2>Izvori prepoznavanja</h2>
+      <label class="rng">Jezik govora
+        <select id="lang"><option value="bs-BA">Bosanski</option><option value="hr-HR">Hrvatski</option><option value="sr-RS">Srpski</option><option value="en-US">Engleski (US)</option><option value="en-GB">Engleski (UK)</option></select>
+      </label>
+      <ul class="sources" id="sources"></ul>
+      <p class="muted small">Tri izvora rade zajedno. <b>Glas</b> prepoznaje sve riječi kad pričaš naglas, a usput uči tvoje usne. <b>Engleski AI čitač</b> čita 500 engleskih riječi samo sa usana, bez treninga. <b>Tvoje usne</b> čitaju riječi koje je program naučio od tebe, i tiho, bez glasa.</p>
+      <p class="note" id="learnNote" hidden></p>
+
+      <h2>Brzi trening</h2>
+      <p class="muted">Riječi se pojavljuju na videu jedna po jedna, a ti ih izgovaraš. Najtačnije je kad ih izgovoriš onako kako ćeš kasnije pričati (tiho ili naglas).</p>
+      <div class="row wrap">
+        <select id="pack" aria-label="Paket riječi"></select>
+        <select id="packReps" aria-label="Ponavljanja"><option value="2">2 kruga</option><option value="3" selected>3 kruga</option><option value="4">4 kruga</option></select>
+        <button class="primary" id="btnTrain" type="button">Počni trening</button>
+      </div>
+      <div class="progress" id="trainProg" hidden><i></i></div>
+
+      <h2>Rječnik <span class="muted small" id="vocabCount"></span></h2>
+      <p class="muted">Pojedinačna riječ: upiši je, klikni <b>Snimi</b>, sačekaj odbrojavanje i izgovori je.</p>
       <form id="recForm" class="row">
         <input id="word" placeholder="npr. hvala" autocomplete="off" maxlength="40">
         <button class="primary" id="btnRec" type="submit">Snimi <kbd>R</kbd></button>
@@ -91,7 +111,7 @@
       <ul class="vocab" id="vocab"></ul>
 
       <div class="result" id="result" hidden>
-        <h2>Zadnje prepoznavanje</h2>
+        <h2>Zadnje prepoznavanje (kandidati)</h2>
         <div id="rank"></div>
       </div>
 
@@ -119,11 +139,17 @@
       </div>
 
       <div class="row wrap">
-        <button id="btnCalib" class="primary">Kalibracija 45 s <kbd>C</kbd></button>
+        <button id="btnCalib" class="primary">Kalibracija 50 s <kbd>C</kbd></button>
         <div class="progress" id="calProg" hidden><i></i></div>
       </div>
 
       <h2>Ispitivanje</h2>
+      <p class="muted small">Metoda kontrolnih pitanja, kao kod poligrafa. <b>K (kontrolno)</b> je pitanje na koje većina ljudi pomalo laže ili se nelagodno osjeća („Jesi li ikada slagao nekoga ko ti vjeruje?“). <b>R (relevantno)</b> je pitanje o onome što zaista provjeravaš. Program poredi reakciju na R sa reakcijom na K: ako je reakcija na R jača, to je znak obmane.</p>
+      <div class="seg" role="radiogroup" aria-label="Tip pitanja">
+        <label><input type="radio" name="qtype" id="qtR" value="R" checked><span>R relevantno <kbd>L</kbd></span></label>
+        <label><input type="radio" name="qtype" id="qtK" value="K"><span>K kontrolno <kbd>K</kbd></span></label>
+        <label><input type="radio" name="qtype" id="qtN" value="N"><span>N neutralno</span></label>
+      </div>
       <form id="askForm" class="row">
         <input id="qText" placeholder="Pitanje (opcionalno)" autocomplete="off">
         <button class="primary" type="submit">Postavi <kbd>Space</kbd></button>
@@ -131,10 +157,14 @@
       </form>
       <details class="qlist">
         <summary>Lista pitanja za prikaz na ekranu</summary>
-        <textarea id="qList" rows="5" placeholder="Jedno pitanje po redu. N prikazuje sljedeće na videu.">Jesi li danas bio na poslu?
-Da li si ikada uzeo nešto što nije tvoje?
-Jesi li pročitao poruke na tuđem telefonu?
-Da li si rekao istinu na prošlom pitanju?</textarea>
+        <textarea id="qList" rows="7" placeholder="Jedno pitanje po redu, sa oznakom R:, K: ili N:. Taster N prikazuje sljedeće na videu.">N: Da li sada sjediš?
+K: Jesi li ikada slagao nekoga ko ti vjeruje?
+R: Jesi li ti uzeo novac iz ladice?
+N: Da li je danas radni dan?
+K: Jesi li ikada uzeo nešto što nije bilo tvoje?
+R: Znaš li ko je uzeo novac?
+K: Jesi li ikada prekršio obećanje?
+R: Jesi li rekao istinu o jučerašnjem danu?</textarea>
         <button type="button" id="btnNextQ">Sljedeće pitanje <kbd>N</kbd></button>
       </details>
       <p class="muted" id="qState">Nema aktivnog pitanja.</p>
@@ -165,6 +195,10 @@ Da li si rekao istinu na prošlom pitanju?</textarea>
       <h2>Čitanje s usana</h2>
       <label class="rng">Pauza između riječi <output id="oPause">380 ms</output><input type="range" id="cPause" min="200" max="1200" step="20" value="380"></label>
       <label class="rng">Osjetljivost detekcije govora <output id="oSens">1.0×</output><input type="range" id="cSens" min="0.4" max="2.5" step="0.05" value="1"></label>
+      <h2>Prepoznavanje</h2>
+      <label class="tgl"><input type="checkbox" id="cAsr"> Glas → tekst (Web Speech; zvuk obrađuje Google/Apple servis)</label>
+      <label class="tgl"><input type="checkbox" id="cLearn"> Uči usne iz glasa automatski</label>
+      <label class="tgl"><input type="checkbox" id="cLrw"> Engleski AI čitač usana (preuzima ~13 MB jednom)</label>
       <h2>Analiza iskaza</h2>
       <label class="rng">Prag mikroizraza <output id="oMicro">0.16</output><input type="range" id="cMicro" min="0.08" max="0.4" step="0.01" value="0.16"></label>
       <label class="rng">Prag skretanja pogleda <output id="oGaze">14°</output><input type="range" id="cGaze" min="6" max="30" step="1" value="14"></label>
@@ -177,7 +211,8 @@ Da li si rekao istinu na prošlom pitanju?</textarea>
         <p><b>Lice:</b> MediaPipe Face Landmarker — 478 3D tačaka, 52 ARKit blendshape signala i matrica poze glave, ~30 puta u sekundi, na tvom računaru.</p>
         <p><b>Usne:</b> 26 obilježja po frejmu (geometrija usana normalizovana razmakom očiju + mišićni signali usta). Govor se detektuje iz energije pokreta usana. Riječi se prepoznaju poređenjem sa tvojim primjerima (DTW sa pojasom Sakoe-Chiba, standardizacija, delta obilježja); duži iskazi se dekodiraju kao niz riječi (one-pass dinamičko programiranje).</p>
         <p><b>Puls:</b> rPPG — mikro-promjene boje kože na čelu i obrazima, algoritam POS, FFT u opsegu 42–192 bpm.</p>
-        <p><b>Iskaz:</b> puls, treptanje, skretanje pogleda, pokreti glave, stiskanje usana, napetost i asimetrija lica, mikroizrazi (&lt; 0,5 s) i latencija odgovora — svaki kao z-vrijednost u odnosu na tvoju kalibraciju, ponderisano u indeks 0–100.</p>
+        <p><b>Engleski AI čitač:</b> ShuffleNetV2 + TCN mreža (Ma i sar., ICASSP 2022) istrenirana na LRW skupu (500 riječi, 85% tačnost na testnom skupu). Radi u pregledniku preko ONNX Runtime; usta se poravnavaju isto kao u treningu.</p>
+        <p><b>Iskaz:</b> 12 kanala — fazna reakcija pulsa, visina i jačina glasa, oklijevanje, latencija, aktivnost lica u odnosu na tvoje neutralno lice, mikroizrazi, treptanje (prag prilagođen tvojim očima), pogled, stiskanje usana, pokreti glave, asimetrija. Baza je robusna (medijana, MAD). Relevantna pitanja se boduju u odnosu na najbliža kontrolna, po uzoru na ESS bodovanje poligrafa: ≤ −4 znakovi obmane, ≥ +3 bez znakova obmane, između neodlučno.</p>
       </div>
     </div>
   </aside>
@@ -194,14 +229,14 @@ Da li si rekao istinu na prošlom pitanju?</textarea>
   <canvas id="timeline" height="150"></canvas>
   <div class="scroll">
     <table id="qtable">
-      <thead><tr><th>#</th><th>Pitanje</th><th>Latencija</th><th>Puls</th><th>Treptanje</th><th>Pogled</th><th>Mikroizrazi</th><th>Indeks</th><th>Ocjena</th></tr></thead>
-      <tbody><tr class="emptyrow"><td colspan="9">Postavi pitanje (Space) — svaki odgovor se ovdje boduje u odnosu na bazu.</td></tr></tbody>
+      <thead><tr><th>#</th><th>Tip</th><th>Pitanje</th><th>Latencija</th><th>Δ Puls</th><th>Δ Glas</th><th>Lice</th><th>Mikroizrazi</th><th>Reakcija</th><th>R vs K</th><th>Ocjena</th></tr></thead>
+      <tbody></tbody>
     </table>
   </div>
 </section>
 
 <footer class="foot">
-  <p><b>Važno:</b> ne postoji tehnologija koja pouzdano otkriva laž — ni poligraf. Ovaj program mjeri <i>odstupanje od tvog baznog nivoa</i>: stres, uzbuđenje i kognitivno opterećenje. To mogu izazvati i nervoza, ljutnja ili samo neugodno pitanje. Koristi ga za zabavu, trening i istraživanje, nikad kao dokaz protiv nekoga. Čitanje s usana prepoznaje samo riječi koje je naučilo od tebe; vizemi pokazuju oblik usta, ne tačna slova (npr. P, B i M izgledaju isto).</p>
+  <p><b>Važno:</b> ne postoji tehnologija koja pouzdano otkriva laž — ni poligraf (u nezavisnim studijama 60–90% tačnosti, uz lažne optužbe nevinih). Ovaj program mjeri <i>odstupanje od tvog baznog nivoa</i>: stres, uzbuđenje i kognitivno opterećenje. To mogu izazvati i nervoza, ljutnja ili samo neugodno pitanje. Koristi ga za zabavu, trening i istraživanje, nikad kao dokaz protiv nekoga. Čitanje s usana prepoznaje samo riječi koje je naučilo od tebe; vizemi pokazuju oblik usta, ne tačna slova (npr. P, B i M izgledaju isto).</p>
 </footer>
 
 <div class="toast" id="toast" hidden></div>

@@ -13,9 +13,10 @@ export class Pulse {
   }
   reset() { this.samples = []; this.bpm = null; this.quality = 0; this.history = []; this.wave = []; }
 
-  push(t, rgb) {
+  push(t, rgb, motion = 0) {
     if (!rgb) return;
-    this.samples.push({ t, r: rgb[0], g: rgb[1], b: rgb[2] });
+    // pokret glave kvari signal: označi uzorak (kasnije smanjuje kvalitet)
+    this.samples.push({ t, r: rgb[0], g: rgb[1], b: rgb[2], m: motion > 35 ? 1 : 0 });
     while (this.samples.length && t - this.samples[0].t > 16000) this.samples.shift();
     if (t - this.lastCompute > 500) { this.lastCompute = t; this.compute(); }
   }
@@ -23,7 +24,7 @@ export class Pulse {
   compute() {
     const s = this.samples;
     if (s.length < 60) return;
-    const t1 = s[s.length - 1].t, t0 = Math.max(s[0].t, t1 - 12000);
+    const t1 = s[s.length - 1].t, t0 = Math.max(s[0].t, t1 - 10000);
     if (t1 - t0 < 6000) return;
     const fs = this.fs, n = Math.floor(((t1 - t0) / 1000) * fs);
     const R = new Float64Array(n), G = new Float64Array(n), B = new Float64Array(n);
@@ -62,7 +63,10 @@ export class Pulse {
     // stabilnost: koliko se zadnje procjene slažu (šum skače, pravi puls je stabilan)
     const mad = sorted.reduce((a, v) => a + Math.abs(v - med), 0) / sorted.length;
     const stab = this.history.length >= 3 ? Math.exp(-mad / 6) : 0.5;
-    this.quality = Math.max(0, Math.min(1, ((snr - 0.3) / 1.2) * stab * 1.4));
+    let moved = 0, cnt = 0;
+    for (const x of s) if (x.t >= t0) { moved += x.m; cnt++; }
+    const motionOk = cnt ? 1 - Math.min(1, (moved / cnt) * 2) : 1;
+    this.quality = Math.max(0, Math.min(1, ((snr - 0.3) / 1.2) * stab * 1.4 * motionOk));
     if (this.quality > 0.15) this.bpm = med;
     // valni oblik za prikaz (zadnjih ~5 s, filtrirano)
     const tail = H.slice(Math.max(0, n - 5 * fs));
