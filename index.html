@@ -7,7 +7,7 @@
 <meta name="description" content="Program koji preko kamere čita s usana i analizira lice: vizemi, prepoznavanje riječi, puls bez kontakta, treptanje, pogled, mikroizrazi i indeks stresa u odnosu na lični bazni nivo.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;700&display=swap">
-<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/app.css?v=4">
 </head>
 <body>
 <header class="top">
@@ -43,8 +43,8 @@
         <p>Pokreni kameru ili učitaj video. Program prati 478 tačaka lica i 52 mišićna signala u realnom vremenu, potpuno lokalno — ništa ne napušta tvoj računar.</p>
         <ol>
           <li>Lice u kadru, ravnomjerno svjetlo spreda.</li>
-          <li><b>Čitanje s usana:</b> snimi po 3–5 primjera riječi koje želiš da prepoznaje.</li>
-          <li><b>Detektor laži:</b> uradi kalibraciju (45 s), pa postavljaj pitanja.</li>
+          <li><b>Čitanje s usana:</b> pričaj naglas riječ po riječ — program piše riječi i uči tvoje usne; poslije ih čita i bez glasa.</li>
+          <li><b>Stres:</b> sjedi mirno ~20 s da upozna tvoje normalno stanje; za ispitivanje uradi kalibraciju (50 s).</li>
         </ol>
       </div>
     </div>
@@ -89,7 +89,7 @@
         <select id="lang"><option value="bs-BA">Bosanski</option><option value="hr-HR">Hrvatski</option><option value="sr-RS">Srpski</option><option value="en-US">Engleski (US)</option><option value="en-GB">Engleski (UK)</option></select>
       </label>
       <ul class="sources" id="sources"></ul>
-      <p class="muted small">Tri izvora rade zajedno. <b>Glas</b> prepoznaje sve riječi kad pričaš naglas, a usput uči tvoje usne. <b>Engleski AI čitač</b> čita 500 engleskih riječi samo sa usana, bez treninga. <b>Tvoje usne</b> čitaju riječi koje je program naučio od tebe, i tiho, bez glasa.</p>
+      <p class="muted small"><b>Kako početi:</b> pričaj naglas, riječ po riječ, sa malom pauzom. <b>Glas</b> odmah piše sve riječi (bosanski ili engleski) i usput uči kako tvoje usne izgledaju za svaku riječ. Kad riječ ponoviš 3–8 puta, program je čita i <b>samo sa usana</b>, kad je izgovoriš bez glasa. <b>Engleski AI čitač</b> pokušava 500 engleskih riječi bez treninga, ali na običnoj kameri je nepouzdan.</p>
       <p class="note" id="learnNote" hidden></p>
 
       <h2>Brzi trening</h2>
@@ -198,7 +198,7 @@ R: Jesi li rekao istinu o jučerašnjem danu?</textarea>
       <h2>Prepoznavanje</h2>
       <label class="tgl"><input type="checkbox" id="cAsr"> Glas → tekst (Web Speech; zvuk obrađuje Google/Apple servis)</label>
       <label class="tgl"><input type="checkbox" id="cLearn"> Uči usne iz glasa automatski</label>
-      <label class="tgl"><input type="checkbox" id="cLrw"> Engleski AI čitač usana (preuzima ~37 MB jednom, samo kad je jezik engleski)</label>
+      <label class="tgl"><input type="checkbox" id="cLrw"> Engleski AI čitač usana (preuzima ~37 MB jednom, samo kad je jezik engleski; eksperimentalno, licenca samo za nekomercijalnu upotrebu)</label>
       <h2>Analiza iskaza</h2>
       <label class="rng">Prag mikroizraza <output id="oMicro">0.16</output><input type="range" id="cMicro" min="0.08" max="0.4" step="0.01" value="0.16"></label>
       <label class="rng">Prag skretanja pogleda <output id="oGaze">14°</output><input type="range" id="cGaze" min="6" max="30" step="1" value="14"></label>
@@ -206,10 +206,16 @@ R: Jesi li rekao istinu o jučerašnjem danu?</textarea>
       <label class="tgl"><input type="checkbox" id="cMesh"> Prikaži mrežu lica (478 tačaka)</label>
       <label class="tgl"><input type="checkbox" id="cMirror" checked> Ogledalo (preslikaj kameru)</label>
       <label class="tgl"><input type="checkbox" id="cRoi" checked> Prikaži zone mjerenja pulsa</label>
+      <h2>Dijagnostika</h2>
+      <p class="muted small">Ako nešto ne radi, kopiraj izvještaj i pošalji ga. Ne sadrži sliku ni zvuk, samo stanje programa.</p>
+      <pre class="diag" id="diag">Pokreni kameru…</pre>
+      <div class="row wrap"><button id="btnDiag">Kopiraj izvještaj</button><button id="btnMicMode">Mikrofon: automatski</button></div>
+
       <h2>Kako radi</h2>
       <div class="how">
         <p><b>Lice:</b> MediaPipe Face Landmarker — 478 3D tačaka, 52 ARKit blendshape signala i matrica poze glave, ~30 puta u sekundi, na tvom računaru.</p>
-        <p><b>Usne:</b> 26 obilježja po frejmu (geometrija usana normalizovana razmakom očiju + mišićni signali usta). Govor se detektuje iz energije pokreta usana. Riječi se prepoznaju poređenjem sa tvojim primjerima (DTW sa pojasom Sakoe-Chiba, standardizacija, delta obilježja); duži iskazi se dekodiraju kao niz riječi (one-pass dinamičko programiranje).</p>
+        <p><b>Usne:</b> 71 obilježje po frejmu: geometrija usana i mišićni signali usta (26) + izgled usta (45 niskih frekvencija 2D DCT-a poravnatog isječka usta — vidi zube, jezik i tamnu šupljinu). Govor se detektuje iz energije pokreta usana. Riječi se prepoznaju poređenjem sa tvojim primjerima (DTW, standardizacija, delta obilježja); duži iskazi kao niz riječi (one-pass dinamičko programiranje).</p>
+        <p><b>Izmjerena tačnost usana</b> (samo slika, bez zvuka; stvarni govor iz GRID korpusa, 22 riječi izgovorene u rečenicama): 3 primjera po riječi ≈ 65%, 5 ≈ 76%, 8 ≈ 81% (stara verzija: 49%, 59%, 67%) (slučajno pogađanje 4.5%). Odvojeno izgovorene riječi su lakše od riječi u rečenici.</p>
         <p><b>Puls:</b> rPPG — mikro-promjene boje kože na čelu i obrazima, algoritam POS, FFT u opsegu 42–192 bpm.</p>
         <p><b>Engleski AI čitač:</b> ShuffleNetV2 + TCN mreža (Ma i sar., ICASSP 2022) istrenirana na LRW skupu (500 riječi, 85% tačnost na testnom skupu). Radi u pregledniku preko ONNX Runtime; usta se poravnavaju isto kao u treningu.</p>
         <p><b>Iskaz:</b> 12 kanala — fazna reakcija pulsa, visina i jačina glasa, oklijevanje, latencija, aktivnost lica u odnosu na tvoje neutralno lice, mikroizrazi, treptanje (prag prilagođen tvojim očima), pogled, stiskanje usana, pokreti glave, asimetrija. Baza je robusna (medijana, MAD). Relevantna pitanja se boduju u odnosu na najbliža kontrolna, po uzoru na ESS bodovanje poligrafa: ≤ −4 znakovi obmane, ≥ +3 bez znakova obmane, između neodlučno.</p>
@@ -236,11 +242,11 @@ R: Jesi li rekao istinu o jučerašnjem danu?</textarea>
 </section>
 
 <footer class="foot">
-  <p><b>Važno:</b> ne postoji tehnologija koja pouzdano otkriva laž — ni poligraf (u nezavisnim studijama 60–90% tačnosti, uz lažne optužbe nevinih). Ovaj program mjeri <i>odstupanje od tvog baznog nivoa</i>: stres, uzbuđenje i kognitivno opterećenje. To mogu izazvati i nervoza, ljutnja ili samo neugodno pitanje. Koristi ga za zabavu, trening i istraživanje, nikad kao dokaz protiv nekoga. Čitanje s usana prepoznaje samo riječi koje je naučilo od tebe; vizemi pokazuju oblik usta, ne tačna slova (npr. P, B i M izgledaju isto).</p>
+  <p><b>Važno:</b> ne postoji tehnologija koja pouzdano otkriva laž — ni poligraf (u nezavisnim studijama 60–90% tačnosti, uz lažne optužbe nevinih). Ovaj program mjeri <i>odstupanje od tvog baznog nivoa</i>: stres, uzbuđenje i kognitivno opterećenje. To mogu izazvati i nervoza, ljutnja ili samo neugodno pitanje. Koristi ga za zabavu, trening i istraživanje, nikad kao dokaz protiv nekoga. Čitanje samo sa usana prepoznaje riječi koje je naučilo od tebe (izmjereno 65–81% na stvarnom govoru, zavisno od broja primjera); vizemi pokazuju oblik usta, ne tačna slova (npr. P, B i M izgledaju isto).</p>
 </footer>
 
 <div class="toast" id="toast" hidden></div>
 <script>if (location.protocol === 'file:') document.getElementById('status').innerHTML = '<i class="err"></i><span>Otvori preko start.py (dvoklik ili: python start.py) — preglednik ne dozvoljava kameru i model iz file:// adrese.</span>';</script>
-<script type="module" src="js/main.js"></script>
+<script type="module" src="js/main.js?v=4"></script>
 </body>
 </html>

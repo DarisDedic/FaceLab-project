@@ -1,7 +1,7 @@
 // Čitanje s usana: ekstrakcija obilježja usana, vizuelna detekcija govora,
 // klasifikacija vizema i prepoznavanje riječi (DTW + povezano prepoznavanje).
 
-import { d3, polyArea2D, IDX, avg2 } from './face.js';
+import { d3, polyArea2D, IDX, avg2 } from './face.js?v=4';
 
 export const FEATURE_NAMES = [
   'otvor_unutra', 'otvor_vani', 'sirina_vani', 'sirina_unutra', 'otvor_lijevo', 'otvor_desno',
@@ -28,6 +28,68 @@ export function lipFeatures(lm, bs, W, H) {
   f[19] = bs.mouthShrugUpper || 0; f[20] = avg2(bs, 'mouthPress'); f[21] = avg2(bs, 'mouthLowerDown');
   f[22] = avg2(bs, 'mouthUpperUp'); f[23] = avg2(bs, 'mouthFrown'); f[24] = avg2(bs, 'mouthDimple');
   f[25] = (bs.mouthLeft || 0) - (bs.mouthRight || 0);
+  return f;
+}
+
+// Oblik usana: 40 tačaka (vanjska + unutrašnja kontura) u koordinatama poravnatim s licem:
+// ishodište ispod nosa (stabilna tačka), osa x duž linije očiju, jedinica = razmak očiju.
+// Tako spuštanje vilice, isturanje i razvlačenje usana ostaju vidljivi, a pomjeranje glave ne.
+export const SHAPE_PTS = [...IDX.lipsOuter, ...IDX.lipsInner];
+export function lipShape(lm, W, H) {
+  const L = lm[33], R = lm[263], O = lm[2];
+  const ex = (R.x - L.x) * W, ey = (R.y - L.y) * H;
+  const iod = Math.hypot(ex, ey) || 1, ux = ex / iod, uy = ey / iod;
+  const ox = O.x * W, oy = O.y * H;
+  const f = new Float32Array(SHAPE_PTS.length * 2);
+  SHAPE_PTS.forEach((i, k) => {
+    const dx = lm[i].x * W - ox, dy = lm[i].y * H - oy;
+    f[2 * k] = (dx * ux + dy * uy) / iod;
+    f[2 * k + 1] = (-dx * uy + dy * ux) / iod;
+  });
+  return f;
+}
+
+// Izgled usta (zubi, jezik, tamna šupljina): niske frekvencije 2D DCT-a sivog isječka usta.
+// Klasična metoda iz audio-vizuelnog prepoznavanja govora; ne treba trening ni model.
+// Ulaz: 88x88 sivi isječak poravnat s licem, usta u centru (isti kao za AI model).
+const DCT_W = 16, DCT_H = 12, DCT_K = 45;
+const ZZ = (() => {
+  const o = [];
+  for (let s = 1; o.length < DCT_K; s++) for (let v = 0; v <= s; v++) { const u = s - v; if (u < DCT_W && v < DCT_H && o.length < DCT_K) o.push([u, v]); }
+  return o;
+})();
+const COS = (n, N) => Array.from({ length: N }, (_, x) => Math.cos(((2 * x + 1) * n * Math.PI) / (2 * N)));
+const CU = Array.from({ length: DCT_W }, (_, u) => COS(u, DCT_W)), CV = Array.from({ length: DCT_H }, (_, v) => COS(v, DCT_H));
+export const NA = DCT_K;
+// Puni vektor za prepoznavanje riječi: geometrija + mišići usta (26) i izgled usta (45).
+// Izmjereno na stvarnom govoru (GRID s1, 22 riječi u rečenicama): 3 primjera 49% -> 65%, 5: 59% -> 76%, 8: 67% -> 81%.
+export const NREC = NF + NA;
+export const REC_WEIGHTS = Array.from({ length: NREC }, (_, i) => (i < NF ? 1 : Math.sqrt(NF / NA)));
+export function recFeatures(geo, gray) {
+  const f = new Float32Array(NREC);
+  f.set(geo, 0);
+  if (gray) f.set(mouthAppearance(gray), NF);
+  return f;
+}
+export function mouthAppearance(g, S = 88) {
+  // regija 64x48 oko centra -> 16x12 (prosjek blokova 4x4)
+  const x0 = (S >> 1) - 32, y0 = (S >> 1) - 24;
+  const b = new Float32Array(DCT_W * DCT_H);
+  for (let y = 0; y < DCT_H; y++) for (let x = 0; x < DCT_W; x++) {
+    let s = 0;
+    for (let yy = 0; yy < 4; yy++) { const r = (y0 + y * 4 + yy) * S + x0 + x * 4; s += g[r] + g[r + 1] + g[r + 2] + g[r + 3]; }
+    b[y * DCT_W + x] = s / 16;
+  }
+  // neovisno o osvjetljenju: oduzmi srednju vrijednost, podijeli kontrastom
+  let m = 0; for (const v of b) m += v; m /= b.length;
+  let sd = 0; for (const v of b) sd += (v - m) ** 2; sd = Math.sqrt(sd / b.length) || 1;
+  for (let i = 0; i < b.length; i++) b[i] = (b[i] - m) / sd;
+  const f = new Float32Array(DCT_K);
+  ZZ.forEach(([u, v], k) => {
+    let s = 0;
+    for (let y = 0; y < DCT_H; y++) { const cv = CV[v][y]; for (let x = 0; x < DCT_W; x++) s += b[y * DCT_W + x] * CU[u][x] * cv; }
+    f[k] = s / Math.sqrt(DCT_W * DCT_H);
+  });
   return f;
 }
 
@@ -59,8 +121,9 @@ export class MouthActivity {
   get threshold() { return (this.floor * 3 + 0.18) / this.sensitivity; }
   reset() { this.buf = []; this.prev = null; this.speaking = false; this.above = 0; }
 
-  push(t, f) {
-    this.buf.push({ t, f });
+  // f = obilježja za detekciju pokreta; rf (opcionalno) = puni vektor koji se čuva za prepoznavanje
+  push(t, f, rf) {
+    this.buf.push({ t, f: rf || f });
     while (this.buf.length && t - this.buf[0].t > this.maxMs + 1500) this.buf.shift();
     if (this.prev) {
       const dt = Math.max(1, t - this.prev.t) / 1000;
@@ -163,7 +226,8 @@ export function classifyViseme(f, rest, speaking) {
 // Prepoznavač riječi: few-shot, korisnik snima svoje primjere; DTW nad standardizovanim
 // obilježjima + brzinama promjene. Za duže iskaze: povezano prepoznavanje više riječi (one-pass DP).
 export class LipRecognizer {
-  constructor() {
+  constructor(opts = {}) {
+    this.weights = opts.weights || null; // težina po dimenziji (grupe obilježja jednako važne)
     this.templates = []; // {id, word, seq: Float32Array[] (sirova, 30fps)}
     this.mean = null; this.std = null;
     this.prepared = [];
@@ -182,16 +246,19 @@ export class LipRecognizer {
   removeWord(w) { this.templates = this.templates.filter((t) => t.word !== w); this.dirty = true; }
 
   toJSON() {
-    return { v: 1, nf: NF, templates: this.templates.map((t) => ({ id: t.id, word: t.word, seq: t.seq.map((f) => Array.from(f, (x) => +x.toFixed(4))) })) };
+    return { v: 2, nf: this.nf, templates: this.templates.map((t) => ({ id: t.id, word: t.word, seq: t.seq.map((f) => Array.from(f, (x) => +x.toFixed(4))) })) };
   }
   load(o) {
-    if (!o || o.nf !== NF) throw new Error('Nekompatibilan format rječnika');
+    if (!o || (this.expectNf && o.nf !== this.expectNf)) throw new Error('Rječnik je iz starije verzije programa — snimi riječi ponovo');
     this.templates = o.templates.map((t) => ({ id: t.id, word: t.word, seq: t.seq.map((a) => Float32Array.from(a)) }));
     this.dirty = true;
   }
 
+  get nf() { return this.templates[0]?.seq[0]?.length || this.expectNf || NF; }
+
   _stats() {
     const all = this.templates.flatMap((t) => t.seq);
+    const NF = this.nf;
     const mean = new Float32Array(NF), std = new Float32Array(NF);
     if (!all.length) { std.fill(1); return { mean, std }; }
     for (const f of all) for (let i = 0; i < NF; i++) mean[i] += f[i];
@@ -201,11 +268,14 @@ export class LipRecognizer {
     for (let i = 0; i < NF; i++) { std[i] = Math.sqrt(std[i] / all.length); s += std[i]; }
     // pod za std: dimenzije koje se skoro ne mijenjaju ne smiju dominirati šumom
     for (let i = 0; i < NF; i++) std[i] = Math.max(std[i], 0.02, (s / NF) * 0.25);
+    // težine: std se dijeli težinom (veća težina = dimenzija više utiče na udaljenost)
+    if (this.weights) for (let i = 0; i < NF; i++) std[i] /= this.weights[i] || 1;
     return { mean, std };
   }
 
   // standardizacija + izglađivanje + delta obilježja
   prep(seq) {
+    const NF = this.nf;
     const n = seq.length, D = NF * 2;
     const z = seq.map((f) => { const o = new Float32Array(NF); for (let i = 0; i < NF; i++) o[i] = (f[i] - this.mean[i]) / this.std[i]; return o; });
     const sm = z.map((_, t) => {

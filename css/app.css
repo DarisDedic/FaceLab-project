@@ -197,3 +197,5 @@ tr.calib td{color:var(--muted)}
 .qt.qR{background:var(--alert)}.qt.qK{background:#2fd17a}.qt.qN{background:#c9c9c9}
 .result h3{margin-top:12px}
 #trainProg{margin:6px 0 4px}
+
+.diag{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:rgba(255,255,255,.04);border:1px solid var(--line,#2a2a2a);border-radius:10px;padding:10px 12px;white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto;margin:8px 0}

@@ -1,11 +1,11 @@
-import { FaceLandmarker, FilesetResolver } from '../vendor/vision_bundle.mjs';
-import { IDX, bsMap, headPose } from './face.js';
-import { lipFeatures, MouthActivity, LipRecognizer, resample, classifyViseme, VISEMES, NF } from './lips.js';
-import { Pulse, sampleSkin } from './pulse.js';
-import { TruthAnalyzer, CHANNELS, CH, LIVE, EMOTIONS, CALIB_PROMPTS, verdict } from './truth.js';
-import { AudioAnalyzer, SpeechRec } from './audio.js';
-import { LRW } from './lrw.js';
-import { PACKS } from './wordpacks.js';
+import { FaceLandmarker, FilesetResolver } from '../vendor/vision_bundle.mjs?v=4';
+import { IDX, bsMap, headPose } from './face.js?v=4';
+import { lipFeatures, MouthActivity, LipRecognizer, resample, classifyViseme, VISEMES, NF, NREC, REC_WEIGHTS, recFeatures } from './lips.js?v=4';
+import { Pulse, sampleSkin } from './pulse.js?v=4';
+import { TruthAnalyzer, CHANNELS, CH, LIVE, EMOTIONS, CALIB_PROMPTS, verdict } from './truth.js?v=4';
+import { AudioAnalyzer, SpeechRec } from './audio.js?v=4';
+import { LRW } from './lrw.js?v=4';
+import { PACKS } from './wordpacks.js?v=4';
 
 {
   const BASE = new URL('../', import.meta.url);
@@ -23,9 +23,12 @@ import { PACKS } from './wordpacks.js';
   let fpsT = performance.now(), fpsN = 0, fps = 0;
   let lastUi = 0, lastFace = null;
 
-  const cfg = Object.assign({ pause: 380, sens: 1, micro: 0.16, gaze: 14, mesh: false, mirror: true, roi: true, mic: true, lang: 'bs-BA', asr: true, autolearn: true, lrw: true }, store.get('cfg', {}));
+  const cfg = Object.assign({ pause: 380, sens: 1, micro: 0.16, gaze: 14, mesh: false, mirror: true, roi: true, mic: true, lang: 'bs-BA', asr: true, autolearn: true, lrw: false }, store.get('cfg', {}));
+  // v3: engleski AI čitač je isključen po defaultu (na običnoj kameri nepouzdan); mikrofon i glas uključeni
+  if ((cfg.v || 0) < 3) { cfg.v = 3; cfg.lrw = false; cfg.mic = true; cfg.asr = true; store.set('cfg', cfg); }
   const mouth = new MouthActivity({ pauseMs: cfg.pause, sensitivity: cfg.sens });
-  const rec = new LipRecognizer();
+  const rec = new LipRecognizer({ weights: REC_WEIGHTS });
+  rec.expectNf = NREC;
   const pulse = new Pulse();
   const truth = new TruthAnalyzer();
   const audio = new AudioAnalyzer();
@@ -33,7 +36,8 @@ import { PACKS } from './wordpacks.js';
   const lrw = new LRW();
   truth.microThr = cfg.micro; truth.offThr = cfg.gaze;
 
-  try { const v = store.get('vocab', null); if (v) rec.load(v); } catch { /* stari format */ }
+  let oldVocab = false;
+  try { const v = store.get('vocab', null); if (v) rec.load(v); } catch { oldVocab = true; store.set('vocab', null); }
   const savedBase = store.get('baseline2', null);
   if (savedBase) truth.loadBaseline(savedBase);
 
@@ -43,8 +47,19 @@ import { PACKS } from './wordpacks.js';
   let train = null;      // brzi trening
   const txWords = [];    // {text, conf, src}
   const pending = [];    // iskazi usana koji čekaju glas: {t0, t1, seq, lip, lrw, done}
+  const lipStats = [];   // 1/0: da li su usne pogodile riječ koju je glas potvrdio (zadnjih 30)
   let lastSegEnd = 0, lastRank = null;
+  const diag = { delegate: '?', frames: 0, faceFrames: 0, segments: 0, errors: [] };
+  addEventListener('error', (e) => { diag.errors.push(String(e.message).slice(0, 120)); if (diag.errors.length > 5) diag.errors.shift(); });
+  addEventListener('unhandledrejection', (e) => { diag.errors.push(String(e.reason?.message || e.reason).slice(0, 120)); if (diag.errors.length > 5) diag.errors.shift(); });
   const isEn = () => cfg.lang.startsWith('en');
+
+  // Telefon (Android/iPhone) dozvoljava samo jednom korisniku mikrofon: ili prepoznavanje govora,
+  // ili analiza glasa. Zato se mikrofon dodjeljuje prema otvorenoj kartici.
+  const MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+  let exclusiveMic = MOBILE || store.get('exclusiveMic', false);
+  let activeTab = 'lips', micOwner = 'none', audioStream = null, micChain = Promise.resolve();
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ------------------------------------------------------------------ model lica
   async function loadModel() {
@@ -56,8 +71,8 @@ import { PACKS } from './wordpacks.js';
       outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
       minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
     });
-    try { landmarker = await FaceLandmarker.createFromOptions(fs, opts('GPU')); }
-    catch (e) { console.warn('GPU nije dostupan, koristim CPU', e); landmarker = await FaceLandmarker.createFromOptions(fs, opts('CPU')); }
+    try { landmarker = await FaceLandmarker.createFromOptions(fs, opts('GPU')); diag.delegate = 'GPU'; }
+    catch (e) { console.warn('GPU nije dostupan, koristim CPU', e); landmarker = await FaceLandmarker.createFromOptions(fs, opts('CPU')); diag.delegate = 'CPU'; }
     setStatus('ok', 'Model spreman. Pokreni kameru ili učitaj video.');
     $('btnCam').disabled = false;
     listCams();
@@ -90,27 +105,77 @@ import { PACKS } from './wordpacks.js';
     const id = $('cam').value;
     const vc = { deviceId: id ? { exact: id } : undefined, facingMode: id ? undefined : 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
     try {
-      try { stream = await navigator.mediaDevices.getUserMedia({ video: vc, audio: cfg.mic ? { echoCancellation: false, noiseSuppression: true, autoGainControl: false } : false }); }
-      catch (e) { if (!cfg.mic) throw e; stream = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false }); toast('Mikrofon nije dostupan — radim samo sa kamerom.'); }
+      // jedan upit za dozvolu (kamera + mikrofon); zvuk se zatim vodi odvojeno
+      let s;
+      try { s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: cfg.mic ? MIC : false }); }
+      catch (e) { if (!cfg.mic) throw e; s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false }); toast('Mikrofon nije dostupan — radim samo sa kamerom.'); }
+      const at = s.getAudioTracks();
+      stream = new MediaStream(s.getVideoTracks());
+      if (at.length) {
+        if (exclusiveMic) at.forEach((t) => t.stop()); // telefon: oslobodi odmah, applyMic odlučuje ko ga uzima
+        else { audioStream = new MediaStream(at); await audio.start(audioStream); truth.useAudio = true; micOwner = 'analyzer'; }
+      }
       video.srcObject = stream;
       await video.play();
+      tuneCamera(stream.getVideoTracks()[0]);
       setMirror(cfg.mirror);
-      if (stream.getAudioTracks().length) await startAudio(stream);
-      begin('Kamera' + (audio.active ? ' + mikrofon' : ''));
+      begin('Kamera');
+      applyMic();
       listCams();
     } catch (e) {
       setStatus('err', 'Kamera nije dostupna: ' + (e.name === 'NotAllowedError' ? 'dozvola odbijena. Dozvoli kameru u pregledniku.' : e.message));
     }
   }
 
-  async function startAudio(s) {
-    try {
-      await audio.start(new MediaStream(s.getAudioTracks()));
-      truth.useAudio = true;
-      if (cfg.asr && asr.supported) asr.start(cfg.lang);
-    } catch (e) { console.warn('audio', e); }
+  const MIC = { echoCancellation: false, noiseSuppression: true, autoGainControl: false };
+
+  // Ko treba da drži mikrofon: 'both' (računar), 'asr' (glas → tekst), 'analyzer' (analiza glasa) ili 'none'
+  function wantedOwner() {
+    if (!cfg.mic || !stream) return 'none';
+    const asrOk = cfg.asr && asr.supported && !asr.fatal;
+    if (!exclusiveMic) return asrOk ? 'both' : 'analyzer';
+    return activeTab === 'truth' || !asrOk ? 'analyzer' : 'asr';
+  }
+  function applyMic() { micChain = micChain.then(applyMicNow).catch((e) => console.warn('mic', e)); return micChain; }
+  async function applyMicNow() {
+    const want = wantedOwner();
+    if (want === micOwner) return;
+    const needAn = want === 'both' || want === 'analyzer', needAsr = want === 'both' || want === 'asr';
+    if (!needAsr) asr.stop();
+    if (!needAn) { audio.stop(); truth.useAudio = false; audioStream?.getTracks().forEach((t) => t.stop()); audioStream = null; }
+    if (needAn && !audio.active) {
+      if (exclusiveMic) await sleep(400); // pusti da prepoznavanje oslobodi mikrofon
+      try {
+        audioStream = await navigator.mediaDevices.getUserMedia({ audio: MIC });
+        await audio.start(audioStream); truth.useAudio = true;
+      } catch (e) { console.warn('audio', e); toast('Mikrofon nije dostupan za analizu glasa.'); }
+    }
+    if (needAsr) { if (exclusiveMic) await sleep(250); asr.start(cfg.lang); }
+    micOwner = want;
     renderSources();
   }
+  // Ako prepoznavanje ne dobija zvuk dok analiza drži mikrofon: pređi na naizmjenični režim
+  asr.onConflict = () => {
+    if (exclusiveMic || !stream) return;
+    exclusiveMic = true; store.set('exclusiveMic', true);
+    micOwner = 'reset'; applyMic();
+  };
+
+  // Puls: zaključaj ekspoziciju/balans bijele nakon što se kamera smiri (auto-ekspozicija kvari rPPG)
+  function tuneCamera(track) {
+    if (!track?.getCapabilities) return;
+    setTimeout(async () => {
+      try {
+        const c = track.getCapabilities(), adv = {};
+        // 'single-shot' = jednom se podesi pa ostane fiksno (sigurnije od ručnog načina)
+        if (c.exposureMode?.includes('single-shot')) adv.exposureMode = 'single-shot';
+        if (c.whiteBalanceMode?.includes('single-shot')) adv.whiteBalanceMode = 'single-shot';
+        if (Object.keys(adv).length) await track.applyConstraints({ advanced: [adv] });
+        camLocked = Object.keys(adv).join(', ') || 'nije podržano';
+      } catch (e) { camLocked = 'nije uspjelo'; }
+    }, 2500);
+  }
+  let camLocked = 'čekam';
 
   function startFile(file) {
     stopSource();
@@ -123,6 +188,7 @@ import { PACKS } from './wordpacks.js';
   function stopSource() {
     if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
     audio.stop(); asr.stop(); truth.useAudio = false;
+    audioStream?.getTracks().forEach((t) => t.stop()); audioStream = null; micOwner = 'none';
     if (video.src) { URL.revokeObjectURL(video.src); video.removeAttribute('src'); }
   }
 
@@ -130,7 +196,7 @@ import { PACKS } from './wordpacks.js';
     $('empty').hidden = true;
     const fit = () => { if (video.videoWidth) $('frame').style.aspectRatio = `${video.videoWidth} / ${video.videoHeight}`; };
     fit(); video.onresize = fit;
-    mouth.reset(); pulse.reset(); rest = null;
+    mouth.reset(); pulse.reset(); rest = null; truth.resetAuto(); renderTx();
     setStatus('ok', label + ' — analiza u toku.');
     loadLRW();
     if (!running) { running = true; requestAnimationFrame(loop); }
@@ -154,11 +220,18 @@ import { PACKS } from './wordpacks.js';
   // glas je čuo tekst: zamijeni nagađanje usana, i nauči usne ako je jedna riječ
   function onHeard(r) {
     const words = r.text.toLowerCase().replace(/[.,!?;:"„“]/g, '').split(/\s+/).filter(Boolean);
-    const cand = pending.filter((p) => !p.done && p.t1 > r.t - 7000);
+    // iskazi usana iz zadnjih 7 s koje glas još nije potvrdio (i ako je pretpostavka usana već upisana)
+    const cand = pending.filter((p) => !p.heard && p.t1 > r.t - 7000);
     if (recState || train) return; // tokom treninga glas samo potvrđuje
     if (cand.length) {
       // uzmi sve iskaze usana od zadnjih 7 s, prvi nosi tekst
       const first = cand[0];
+      // mjerenje tačnosti usana uživo: šta su usne mislile prije nego što je glas rekao istinu
+      const guess = first.lip && !first.lip.rejected && !first.lip.multi ? first.lip.words[0]?.word : null;
+      if (cand.length === 1 && words.length === 1 && guess && rec.words.includes(words[0])) {
+        lipStats.push(guess === words[0] ? 1 : 0);
+        if (lipStats.length > 30) lipStats.shift();
+      }
       if (cfg.autolearn && words.length <= 3 && cand.length === 1) {
         const label = words.join(' ');
         const n = rec.templates.filter((x) => x.word === label).length;
@@ -170,7 +243,7 @@ import { PACKS } from './wordpacks.js';
           flashLearn(label);
         }
       }
-      for (const p of cand) p.done = true;
+      for (const p of cand) { p.done = true; p.heard = true; }
       replacePlaceholder(first, words.join(' '), r.alts?.[0]?.conf ?? 0.9);
       for (const p of cand.slice(1)) removePlaceholder(p);
     } else {
@@ -193,7 +266,7 @@ import { PACKS } from './wordpacks.js';
     const t = performance.now();
     let res;
     try { res = landmarker.detectForVideo(video, t); } catch (e) { console.error(e); return; }
-    fpsN++;
+    fpsN++; diag.frames++; if (res.faceLandmarks?.length) diag.faceFrames++;
     if (t - fpsT > 1000) { fps = (fpsN * 1000) / (t - fpsT); fpsN = 0; fpsT = t; }
     process(t, res);
   }
@@ -218,10 +291,10 @@ import { PACKS } from './wordpacks.js';
     pulse.push(t, skin.rgb, truth.headSpeed);
     truth.hr(t, pulse.bpm, pulse.quality);
 
-    if (cfg.lrw && isEn()) lrw.push(t, video, lm, W, H);
+    const gray = lrw.push(t, video, lm, W, H); // poravnat isječak usta 88x88
 
     const f = lipFeatures(lm, bs, W, H);
-    const speaking = mouth.push(t, f);
+    const speaking = mouth.push(t, f, recFeatures(f, gray));
     if (!speaking && t - mouth.lastActive > 800) {
       if (!rest) rest = Float32Array.from(f);
       else for (let i = 0; i < NF; i++) rest[i] += (f[i] - rest[i]) * 0.05;
@@ -309,7 +382,10 @@ import { PACKS } from './wordpacks.js';
 
   function renderTx() {
     const el = $('transcript');
-    if (!txWords.length) { el.innerHTML = '<span class="ph">Ovdje se pojavljuje pročitani tekst.</span>'; return; }
+    if (!txWords.length) {
+      const hint = !stream ? 'Pokreni kameru.' : rec.words.length ? 'Izgovori riječ — naglas ili samo usnama.' : 'Pričaj naglas, riječ po riječ. Riječi se pišu iz glasa, a program uči tvoje usne.';
+      el.innerHTML = `<span class="ph">${hint}</span>`; return;
+    }
     el.innerHTML = txWords.slice(-60).map((w, i, a) => {
       if (w.src === 'br') return '<br>';
       const cls = ['w', 's-' + w.src, w.conf < 0.45 ? 'lo' : '', i === a.length - 1 ? 'new' : ''].join(' ');
@@ -319,6 +395,7 @@ import { PACKS } from './wordpacks.js';
   }
 
   mouth.onSegment = async (seg) => {
+    diag.segments++;
     const seq = resample(seg.frames);
     if (recState?.phase === 'listen') { saveSample(seq); return; }
     if (recState) return;
@@ -328,12 +405,13 @@ import { PACKS } from './wordpacks.js';
     const p = { t0: seg.t0, t1: seg.t1, seq, done: false };
     pending.push(p);
     while (pending.length > 12) pending.shift();
-    const listening = audio.active && asr.want && !asr.error;
+    const listening = asr.listening && (micOwner === 'asr' || micOwner === 'both');
     const ph = pushText('…', 0.2, 'wait', p);
     renderTx();
 
     // 1) lični rječnik (DTW)
     const personal = rec.templates.length ? rec.recognize(seq) : null;
+    p.lip = personal;
     // 2) engleski AI model
     let ai = null;
     if (cfg.lrw && isEn() && lrw.status === 'ready') ai = await lrw.recognize(seg.t0, seg.t1);
@@ -359,7 +437,7 @@ import { PACKS } from './wordpacks.js';
     const ac = A ? A.conf : 0;
     if (P && A && P.words.length === 1 && ai.top.some((x) => x.word === P.words[0].word)) return { text: P.words[0].word, conf: Math.min(0.99, pc + 0.2), src: 'lips' };
     if (P && pc >= ac * 1.2) return { text: P.words.map((w) => w.word).join(' '), conf: pc, src: 'lips' };
-    if (A && ac > 0.2) return { text: ai.words.map((w) => w.word).join(' '), conf: ac, src: 'lrw' };
+    if (A && ac > 0.5) return { text: ai.words.map((w) => w.word).join(' '), conf: ac, src: 'lrw' };
     if (P) return { text: P.words.map((w) => w.word).join(' '), conf: pc, src: 'lips' };
     return null;
   }
@@ -470,12 +548,34 @@ import { PACKS } from './wordpacks.js';
   function renderSources() {
     const dot = (k) => `<i class="d ${k}"></i>`;
     const lr = !cfg.lrw ? [dot(''), 'isključen'] : !isEn() ? [dot(''), 'radi kad je jezik engleski'] : lrw.status === 'ready' ? [dot('ok'), 'spreman · 500 riječi'] : lrw.status === 'loading' ? [dot('busy'), `učitavam ${Math.round(lrwProgress * 100)}%`] : lrw.status === 'error' ? [dot('err'), esc(lrw.error || 'greška')] : [dot(''), 'učitava se po pokretanju kamere'];
-    const sr = !asr.supported ? [dot('err'), 'preglednik ne podržava (koristi Chrome/Edge/Safari)'] : !cfg.asr ? [dot(''), 'isključeno'] : !audio.active ? [dot(''), 'čeka mikrofon'] : asr.error ? [dot('err'), 'greška: ' + esc(asr.error)] : [dot('ok'), 'sluša · ' + esc(cfg.lang)];
-    const lp = rec.words.length ? [dot('ok'), `${rec.words.length} riječi`] : [dot(''), 'prazan'];
+    const ERR = { network: 'nema interneta (glas obrađuje Google/Apple)', 'audio-capture': 'mikrofon zauzet', 'language-not-supported': 'jezik nije podržan u ovom pregledniku', 'not-allowed': 'dozvola za mikrofon odbijena', 'service-not-allowed': 'preglednik ne dozvoljava prepoznavanje (probaj Chrome)' };
+    const sr = !asr.supported ? [dot('err'), 'ovaj preglednik ne podržava — koristi Chrome (Android/računar) ili Safari (iPhone)'] : !cfg.asr ? [dot(''), 'isključeno u postavkama'] : !cfg.mic ? [dot(''), 'mikrofon isključen'] : !stream ? [dot(''), 'pokreni kameru'] : exclusiveMic && activeTab === 'truth' ? [dot(''), 'pauzirano dok je otvoren detektor (mikrofon mjeri glas)'] : asr.fatal || asr.error ? [dot('err'), esc(ERR[asr.error] || asr.error)] : asr.running ? [dot('ok'), `sluša · ${esc(asr.usedLang || cfg.lang)}${asr.heard ? ` · ${asr.heard} fraza` : ''}`] : [dot('busy'), 'pokrećem…'];
+    const acc = lipStats.length >= 3 ? ` · pogađa ${lipStats.reduce((a, b) => a + b, 0)}/${lipStats.length} (provjereno glasom)` : '';
+    const lp = rec.words.length ? [dot('ok'), `${rec.words.length} riječi${acc}`] : [dot(''), 'prazan — uči dok pričaš naglas'];
     $('sources').innerHTML = `<li>${lr[0]}<b>Engleski AI čitač usana</b><span>${lr[1]}</span></li><li>${sr[0]}<b>Glas → tekst (sve riječi)</b><span>${sr[1]}</span></li><li>${lp[0]}<b>Tvoje usne (lični rječnik)</b><span>${lp[1]}</span></li>`;
   }
 
   // ------------------------------------------------------------------ UI osvježavanje
+  function diagText() {
+    const tr = stream?.getVideoTracks()[0], st = tr?.getSettings?.() || {};
+    const yn = (b) => (b ? 'da' : 'ne');
+    return [
+      `FaceLab dijagnostika · ${new Date().toISOString()}`,
+      `Uređaj: ${MOBILE ? 'telefon/tablet' : 'računar'} · ${navigator.userAgent}`,
+      `Ekran: ${innerWidth}x${innerHeight} @${devicePixelRatio} · HTTPS: ${yn(isSecureContext)}`,
+      `Model lica: ${landmarker ? 'učitan (' + diag.delegate + ')' : 'nije učitan'}`,
+      `Kamera: ${stream ? `${st.width}x${st.height} @${Math.round(st.frameRate || 0)} fps (obrada ${fps.toFixed(0)} fps)` : 'nije pokrenuta'} · ekspozicija: ${camLocked}`,
+      `Lice pronađeno: ${diag.frames ? Math.round((diag.faceFrames / diag.frames) * 100) : 0}% frejmova (${diag.frames})`,
+      `Mikrofon: ${cfg.mic ? 'uključen' : 'isključen'} · vlasnik: ${micOwner} · režim: ${exclusiveMic ? 'naizmjenično (telefon)' : 'istovremeno'} · analiza: ${audio.active ? Math.round(audio.db) + ' dB, pod ' + Math.round(audio.floor) + ' dB' : 'ne'}`,
+      `Glas→tekst: podržano ${yn(asr.supported)} · uključeno ${yn(cfg.asr)} · radi ${yn(asr.running)} · jezik ${asr.usedLang || cfg.lang} · zvuk stiže ${yn(asr.audioOk)} · fraza ${asr.heard} · greška ${asr.error || '—'} · neuspjeha ${asr.fails}`,
+      `Usne: segmenata ${diag.segments} · rječnik ${rec.words.length} riječi / ${rec.templates.length} primjera · prag pokreta ${mouth.threshold.toFixed(2)} (pod ${mouth.floor.toFixed(2)})`,
+      `Engleski AI: ${lrw.status}${lrw.error ? ' (' + lrw.error + ')' : ''}`,
+      `Puls: ${pulse.bpm ? Math.round(pulse.bpm) : '—'} bpm · kvalitet ${Math.round(pulse.quality * 100)}%`,
+      `Stres baza: ${truth.baseKind || 'skuplja se ' + Math.round(truth.autoProgress * 100) + '%'} · indeks ${Math.round(truth.live.score)}`,
+      `Greške: ${diag.errors.join(' | ') || '—'}`,
+    ].join('\n');
+  }
+
   function setChip(id, text, cls = '') { const e = $(id); e.textContent = text; e.className = 'chip ' + cls; }
   function pct(e, v) { $(e).style.width = Math.max(0, Math.min(100, v * 100)) + '%'; }
 
@@ -487,7 +587,9 @@ import { PACKS } from './wordpacks.js';
     setChip('hudFace', 'Lice praćeno', 'on');
     const sp = truth.isSpeaking;
     setChip('hudSpeak', sp ? 'Govori' : 'Tišina', sp ? 'on' : '');
-    setChip('hudMic', audio.active ? `Mikrofon ${Math.round(audio.db)} dB${audio.f0 ? ' · ' + Math.round(audio.f0) + ' Hz' : ''}` : 'Mikrofon isključen', audio.active && audio.speaking ? 'on' : '');
+    if (audio.active) setChip('hudMic', `Mikrofon ${Math.round(audio.db)} dB${audio.f0 ? ' · ' + Math.round(audio.f0) + ' Hz' : ''}`, audio.speaking ? 'on' : '');
+    else if (micOwner === 'asr') setChip('hudMic', asr.running ? 'Mikrofon → tekst' : 'Mikrofon…', asr.running ? 'on' : '');
+    else setChip('hudMic', 'Mikrofon isključen');
     const vv = VISEMES[curViseme];
     $('vBig').textContent = vv.label;
     $('vName').textContent = vv.name;
@@ -497,10 +599,12 @@ import { PACKS } from './wordpacks.js';
     $('mouthInfo').textContent = `Otvor usta ${(f[0] * 100).toFixed(0)} · pokret ${mouth.energy.toFixed(2)} (prag ${mouth.threshold.toFixed(2)})`;
 
     const L = truth.live;
-    const v = verdict(L.score, !!truth.baseline);
-    $('gNum').textContent = Math.round(L.score);
-    $('gauge').dataset.level = v.level;
-    $('gVerdict').textContent = ['Mirno', 'Pojačana reakcija', 'Jaka reakcija'][v.level];
+    const v = verdict(L.score, !!truth.base);
+    const kind = truth.baseKind;
+    $('gNum').textContent = kind ? Math.round(L.score) : '…';
+    $('gauge').dataset.level = kind ? v.level : 0;
+    $('gVerdict').textContent = kind ? ['Mirno', 'Pojačana reakcija', 'Jaka reakcija'][v.level] : `Upoznajem tvoje lice… ${Math.round(truth.autoProgress * 100)}%`;
+    if (t - (ui.calT || 0) > 1000) { ui.calT = t; updateCal(); }
     renderMetrics(L);
     renderPulse();
     renderEmotions();
@@ -519,7 +623,7 @@ import { PACKS } from './wordpacks.js';
       const pos = (zz) => Math.max(0, Math.min(100, ((zz + 1) / 4) * 100));
       let bar = '';
       if (has && z != null) { const a = pos(0), c = pos(z); bar = `<i class="${z > 2 ? 'hi' : z < 0 ? 'neg' : ''}" style="left:${Math.min(a, c)}%;width:${Math.max(1.5, Math.abs(c - a))}%"></i>`; }
-      const b = truth.baseline?.[k];
+      const b = truth.base?.[k];
       const title = b ? `baza ${m.fmt(b.mean)} ± ${b.sd.toFixed(2)}` : 'bez kalibracije';
       const label = k === 'hr' ? 'Puls vs. baza' : k === 'f0' ? 'Glas vs. baza' : m.label;
       return `<div class="m" title="${title}"><span>${label}</span><b>${has ? m.fmt(v) : '—'}<small>${m.unit}</small></b><div class="zbar">${bar}</div></div>`;
@@ -653,7 +757,10 @@ import { PACKS } from './wordpacks.js';
     if (b?.hrabs) parts.push(`puls ${Math.round(b.hrabs.mean)} bpm`);
     if (b?.f0abs) parts.push(`glas ${Math.round(b.f0abs.mean)} Hz`);
     if (b?.latency) parts.push(`latencija ${b.latency.mean.toFixed(2)} s`);
-    $('gCal').textContent = b ? `Kalibrisano ${new Date(b.t).toLocaleString('bs')}${parts.length ? ' · ' + parts.join(' · ') : ''}` : 'Nije kalibrisano — prvo uradi kalibraciju za tačne rezultate.';
+    const A = truth.autoBase;
+    $('gCal').textContent = b ? `Kalibrisano ${new Date(b.t).toLocaleString('bs')}${parts.length ? ' · ' + parts.join(' · ') : ''}`
+      : A ? `Automatska lična baza (zadnje 3 min)${A.hrabs ? ` · puls ${Math.round(A.hrabs.mean)} bpm` : ''}. Za ispitivanje je tačnija kalibracija.`
+      : 'Sjedi mirno ~20 s da program upozna tvoje normalno stanje (ili uradi kalibraciju).';
   }
 
   function startCalib() {
@@ -731,6 +838,7 @@ import { PACKS } from './wordpacks.js';
   document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
     document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-selected', x === b));
     for (const id of ['lips', 'truth', 'cfg']) $('tab-' + id).hidden = id !== b.dataset.tab;
+    activeTab = b.dataset.tab; applyMic(); renderSources();
     if (b.dataset.tab === 'truth') renderEmotions();
   });
   $('recForm').onsubmit = (e) => { e.preventDefault(); startRecord($('word').value); };
@@ -768,6 +876,11 @@ import { PACKS } from './wordpacks.js';
   $('askForm').onsubmit = (e) => { e.preventDefault(); ask(); };
   $('btnEnd').onclick = () => { truth.finish(); renderTable(); $('prompt').hidden = true; };
   $('btnNextQ').onclick = askNextFromList;
+  $('btnDiag').onclick = async () => { const txt = diagText(); $('diag').textContent = txt; try { await navigator.clipboard.writeText(txt); toast('Izvještaj kopiran — zalijepi ga u poruku.'); } catch { toast('Označi tekst izvještaja i kopiraj ručno.'); } };
+  const micModeLabel = () => ($('btnMicMode').textContent = 'Mikrofon: ' + (exclusiveMic ? 'naizmjenično (glas→tekst ili analiza glasa)' : 'oboje istovremeno'));
+  micModeLabel();
+  setInterval(() => { if (activeTab === 'cfg') $('diag').textContent = diagText(); }, 1000);
+  $('btnMicMode').onclick = () => { exclusiveMic = !exclusiveMic; store.set('exclusiveMic', exclusiveMic); micModeLabel(); if (stream) startCamera(); };
   $('btnCsv').onclick = () => download('facelab-sesija.csv', '\ufeff' + csv(), 'text/csv');
   $('btnJson').onclick = () => download('facelab-sesija.json', JSON.stringify(sessionData(), null, 2), 'application/json');
   $('btnNewSession').onclick = () => { truth.resetSession(); nextQ = 0; renderTable(); drawTimeline(); $('events').innerHTML = '<li class="muted">Još nema događaja.</li>'; toast('Nova sesija (kalibracija zadržana).'); };
@@ -785,11 +898,11 @@ import { PACKS } from './wordpacks.js';
   bindTgl('cMesh', 'mesh'); bindTgl('cRoi', 'roi');
   bindTgl('cMirror', 'mirror', (on) => { if (stream) setMirror(on); });
   bindTgl('cMic', 'mic', () => { if (stream) startCamera(); });
-  bindTgl('cAsr', 'asr', (on) => { if (on && audio.active) asr.start(cfg.lang); else asr.stop(); });
+  bindTgl('cAsr', 'asr', () => applyMic());
   bindTgl('cLearn', 'autolearn');
   bindTgl('cLrw', 'lrw', (on) => { if (on && running) loadLRW(); });
   $('lang').value = cfg.lang;
-  $('lang').onchange = () => { cfg.lang = $('lang').value; store.set('cfg', cfg); asr.error = null; if (audio.active && cfg.asr) asr.start(cfg.lang); if (running) loadLRW(); renderSources(); };
+  $('lang').onchange = () => { cfg.lang = $('lang').value; store.set('cfg', cfg); asr.error = null; if (asr.listening) asr.start(cfg.lang); if (running) loadLRW(); renderSources(); };
 
   addEventListener('keydown', (e) => {
     const tag = e.target.tagName;
@@ -805,8 +918,9 @@ import { PACKS } from './wordpacks.js';
   addEventListener('resize', () => drawTimeline());
 
   renderVocab(); renderTx(); renderTable(); updateCal(); renderEmotions(); drawTimeline(); renderSources();
+  if (oldVocab) setTimeout(() => toast('Čitanje s usana je poboljšano (novi format) — stari rječnik treba ponovo snimiti.'), 800);
   if (truth.baseline) $('btnCalib').textContent = 'Ponovi kalibraciju';
   if (location.protocol !== 'file:') loadModel().catch((e) => { console.error(e); setStatus('err', 'Model se nije učitao: ' + e.message); });
 
-  window.facelab = { rec, truth, pulse, mouth, audio, asr, lrw, txWords, get face() { return lastFace; } };
+  window.facelab = { get micOwner() { return micOwner; }, set micOwner(v) { micOwner = v; }, lipStats, rec, truth, pulse, mouth, audio, asr, lrw, txWords, get face() { return lastFace; } };
 }

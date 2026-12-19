@@ -7,7 +7,7 @@
 //     jača na K = znak istinitosti. Zbir po kanalima daje ocjenu kao kod ESS bodovanja.
 // VAŽNO: nijedan od ovih znakova ne dokazuje laž.
 
-import { avg2, diff2, gazeFromBs, clamp } from './face.js';
+import { avg2, diff2, gazeFromBs, clamp } from './face.js?v=4';
 
 // Kanali po pitanju. two = odstupanje u oba smjera je znak (npr. treptanje: potiskivanje ili nalet).
 export const CHANNELS = [
@@ -25,6 +25,8 @@ export const CHANNELS = [
   { key: 'db', label: 'Jačina glasa', unit: 'dB', w: 0.4, ess: 0, two: true, sdMin: 2.5, prior: [0, 5], fmt: (v) => (v >= 0 ? '+' : '') + v.toFixed(1), rel: true },
 ];
 export const CH = Object.fromEntries(CHANNELS.map((c) => [c.key, c]));
+const AUTO_MIN = 80;        // ~20 s posmatranja (4 uzorka/s) prije prve automatske baze
+const AUTO_SPAN = 180000;   // automatska baza prati zadnje 3 minute
 
 // Kanali za prikaz uživo (klizni prozor)
 export const LIVE = ['hr', 'blink', 'gaze', 'act', 'lip', 'micro', 'head', 'f0'];
@@ -95,7 +97,14 @@ export class TruthAnalyzer {
     this.speaking = false; this.audioSpeaking = false; this.useAudio = false;
     this.lastSpeechEnd = 0; this.lastTick = 0; this.lastT = 0; this.lastHrT = 0;
     this.smile = { genuine: false, level: 0 };
+    // automatska lična baza (bez ručne kalibracije): robusni prosjek zadnje ~3 min
+    this.autoBase = null; this.autoSnaps = []; this.lastAuto = 0; this.autoSince = null;
   }
+
+  // baza koja se koristi: ručna kalibracija ako postoji, inače automatska
+  get base() { return this.baseline || this.autoBase; }
+  get baseKind() { return this.baseline ? 'calib' : this.autoBase ? 'auto' : null; }
+  get autoProgress() { return Math.min(1, this.autoSnaps.length / AUTO_MIN); }
 
   resetSession() { this.frames = []; this.audio = []; this.hrs = []; this.blinks = []; this.events = []; this.series = []; this.questions = []; this.cur = null; }
 
@@ -246,8 +255,9 @@ export class TruthAnalyzer {
     m.hrAbs = this.hrAt(t0, t1);
     if (this.useAudio) {
       const v = this.voice(t0, t1);
-      if (v.f0 != null && this.baseline?.f0abs) m.f0 = v.f0 - this.baseline.f0abs.mean; else if (v.f0 != null) m.f0abs = v.f0;
-      if (v.db != null && this.baseline?.dbabs) m.db = v.db - this.baseline.dbabs.mean;
+      const B = this.base;
+      if (v.f0 != null && B?.f0abs) m.f0 = v.f0 - B.f0abs.mean; else if (v.f0 != null) m.f0abs = v.f0;
+      if (v.db != null && B?.dbabs) m.db = v.db - B.dbabs.mean;
       if (v.hes != null) m.hes = v.hes;
       m._f0 = v.f0; m._db = v.db;
     }
@@ -257,7 +267,7 @@ export class TruthAnalyzer {
   z(key, v) {
     const c = CH[key];
     if (v == null || !Number.isFinite(v) || !c) return null;
-    const b = this.baseline?.[key] || { mean: c.prior[0], sd: c.prior[1] };
+    const b = this.base?.[key] || { mean: c.prior[0], sd: c.prior[1] };
     return (v - b.mean) / Math.max(b.sd, c.sdMin);
   }
 
@@ -276,10 +286,16 @@ export class TruthAnalyzer {
 
   _tick(t) {
     const m = this.aggregate(t - 6000, t, t - 20000);
+    if (!this.calib) {
+      this.autoSnaps.push({ t, ...m });
+      while (this.autoSnaps.length && t - this.autoSnaps[0].t > AUTO_SPAN) this.autoSnaps.shift();
+      if (this.autoSnaps.length >= AUTO_MIN && t - this.lastAuto > 8000) { this.lastAuto = t; this.autoBase = this._autoBase(t); }
+    }
     // puls uživo: odstupanje od baze
-    if (m.hrAbs != null) m.hr = m.hrAbs - (this.baseline?.hrabs?.mean ?? m.hrAbs);
-    const keys = LIVE.filter((k) => k !== 'hr' || this.baseline?.hrabs);
-    const { score, z } = this.reaction(m, keys);
+    if (m.hrAbs != null) m.hr = m.hrAbs - (this.base?.hrabs?.mean ?? m.hrAbs);
+    const keys = LIVE.filter((k) => k !== 'hr' || this.base?.hrabs);
+    let { score, z } = this.reaction(m, keys);
+    if (!this.base) score = 0; // dok se baza ne skupi, ne prikazuj proizvoljan broj
     this.live = { score, metrics: m, z };
     this.series.push({ t, score });
     if (this.series.length > 6000) this.series.shift();
@@ -350,7 +366,7 @@ export class TruthAnalyzer {
     const Ks = this.questions.filter((q) => q.type === 'K' && q.z);
     for (const q of this.questions) {
       if (!q.z || q.type === 'C') continue;
-      if (q.type !== 'R' || !Ks.length) { q.ess = null; q.verdict = verdictReaction(q.score, !!this.baseline, q.type); continue; }
+      if (q.type !== 'R' || !Ks.length) { q.ess = null; q.verdict = verdictReaction(q.score, !!this.base, q.type); continue; }
       // najbliža 2 kontrolna pitanja
       const near = [...Ks].sort((a, b) => Math.abs(a.tAsk - q.tAsk) - Math.abs(b.tAsk - q.tAsk)).slice(0, 2);
       let total = 0;
@@ -370,6 +386,31 @@ export class TruthAnalyzer {
       q.verdict = total <= -4 ? { level: 2, text: 'Znakovi obmane' } : total >= 3 ? { level: 0, text: 'Bez znakova obmane' } : { level: 1, text: 'Neodlučno' };
     }
   }
+
+  // Automatska baza: medijana / MAD kliznih 6-sekundnih prozora zadnje ~3 min. Kratke reakcije
+  // (stres na jedno pitanje) ne pomjeraju medijanu; dugotrajno stanje postaje nova "normala".
+  _autoBase(t) {
+    const S = this.autoSnaps;
+    const b = { auto: true };
+    for (const k of ['gaze', 'head', 'lip', 'act', 'asym', 'blink', 'micro']) {
+      const r = robust(S.map((x) => x[k]), CH[k].sdMin);
+      if (r && r.n >= 20) b[k] = r;
+    }
+    const t0 = S[0].t - 6000;
+    const hrabs = robust(this._range(this.hrs, t0, t).filter((h) => h.q > 0.2).map((h) => h.bpm), 2);
+    if (hrabs && hrabs.n >= 8) b.hrabs = hrabs;
+    b.hr = { mean: 0, sd: 3 };
+    if (this.useAudio) {
+      const a = this._range(this.audio, t0, t).filter((x) => x.sp);
+      const f = robust(a.filter((x) => x.f0 > 60).map((x) => x.f0), 5);
+      if (f && f.n > 40) { b.f0abs = f; b.f0 = { mean: 0, sd: Math.max(CH.f0.sdMin, f.sd * 0.5) }; }
+      const d = robust(a.map((x) => x.db), 1);
+      if (d && d.n > 40) { b.dbabs = d; b.db = { mean: 0, sd: Math.max(CH.db.sdMin, d.sd * 0.6) }; }
+    }
+    this.autoSince ??= t;
+    return b;
+  }
+  resetAuto() { this.autoBase = null; this.autoSnaps = []; this.autoSince = null; }
 
   // ------------------------------------------------------------------ kalibracija
   startCalibration(prompts, durMs = 45000, t = performance.now()) {

@@ -38,7 +38,8 @@ export class LRW {
     }
   }
 
-  // jedan frejm: isjeci i poravnaj usta (radi i kad model još nije učitan, da bafer bude spreman)
+  // jedan frejm: isjeci i poravnaj usta. Radi uvijek (i bez modela): isti isječak služi i za
+  // obilježja izgleda usta u ličnom rječniku.
   push(t, video, lm, W, H) {
     const src = MP_STABLE.map((i) => [lm[i].x * W, lm[i].y * H]);
     if (!this.smooth) this.smooth = src.map((p) => p.slice());
@@ -60,6 +61,7 @@ export class LRW {
     for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2] + 0.5) | 0;
     this.buf.push({ t, g });
     while (this.buf.length && t - this.buf[0].t > 7000) this.buf.shift();
+    return g;
   }
 
   // klip od tačno 29 kadrova na 25 fps (1.16 s) centriran na trenutak c — isto kao u treningu (LRW)
